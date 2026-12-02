@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ricochet Reef</title>
+<style>
+  html,body{margin:0;padding:0;background:#04121e;height:100%;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(120% 90% at 50% 0%,#0a2e44 0%,#04121e 70%)}
+  canvas{display:block;box-shadow:0 18px 60px rgba(0,0,0,.55);border-radius:10px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="800"></canvas></div>
+<script>
+"use strict";
+// ---------- deterministic RNG ----------
+const params = new URLSearchParams(location.search);
+let seed = (parseInt(params.get("seed") || "20261202", 10) >>> 0) || 1;
+function rnd(){ seed = (seed + 0x6D2B79F5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
+function rr(a,b){ return a + rnd() * (b - a); }
+function ri(a,b){ return Math.floor(rr(a, b + 1)); }
+function pick(arr){ return arr[Math.floor(rnd() * arr.length)]; }
+function clamp(v,a,b){ return v < a ? a : (v > b ? b : v); }
+function dist2(x1,y1,x2,y2){ const dx=x1-x2, dy=y1-y2; return dx*dx+dy*dy; }
+
+// ---------- canvas ----------
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 1280, H = 800;
+function fit(){ const s = Math.min(innerWidth / W, innerHeight / H); cv.style.width = (W*s)+"px"; cv.style.height = (H*s)+"px"; }
+addEventListener("resize", fit); fit();
+
+// ---------- audio ----------
+let AC = null, muted = false;
+function audio(){ if(!AC){ try{ AC = new (window.AudioContext || window.webkitAudioContext)(); }catch(e){} } if(AC && AC.state === "suspended") AC.resume(); return AC; }
+function tone(f, d, type, vol, slide){ if(muted) return; const ac = audio(); if(!ac) return; const t = ac.currentTime; const o = ac.createOscillator(), g = ac.createGain(); o.type = type || "sine"; o.frequency.setValueAtTime(f, t); if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t + d); g.gain.setValueAtTime(vol || 0.12, t); g.gain.exponentialRampToValueAtTime(0.0001, t + d); o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + d + 0.02); }
+const sfx = {
+  bounce(){ tone(rr(300,360), 0.07, "triangle", 0.08); },
+  bumper(){ tone(rr(520,600), 0.12, "sine", 0.12, 180); },
+  pop(c){ tone(420 + c*40, 0.16, "square", 0.07, 320); tone(840 + c*60, 0.1, "sine", 0.06); },
+  hurt(){ tone(160, 0.3, "sawtooth", 0.1, -90); },
+  power(){ [523,659,784,1046].forEach((f,i)=> setTimeout(()=>tone(f,0.14,"triangle",0.1), i*55)); },
+  launch(){ tone(240, 0.12, "triangle", 0.1, 260); },
+  over(){ [392,330,262,196].forEach((f,i)=> setTimeout(()=>tone(f,0.22,"triangle",0.1), i*130)); }
+};
+
+// ---------- game state ----------
+const S = {
+  mode: "title", // title | play | over | paused
+  t: 0, shake: 0,
+  score: 0, best: 0, wave: 1, lives: 3,
+  combo: 0, comboT: 0, bestCombo: 0,
+  popped: 0, ricochets: 0, launched: 0, elapsed: 0,
+  paddle: { x: W/2, w: 150, baseW: 150, y: H - 64 },
+  balls: [], jellies: [], bumpers: [], particles: [], drops: [], stingers: [], bubbles: [],
+  power: { wide: 0, shield: false, slow: 0 },
+  banner: "", bannerT: 0, overReason: ""
+};
+try{ S.best = parseInt(localStorage.getItem("ricochet-reef-best") || "0", 10) || 0; }catch(e){}
+for(let i=0;i<70;i++) S.bubbles.push({ x: rr(0,W), y: rr(0,H), r: rr(1.5,4.5), s: rr(8,30), w: rr(0,6.28) });
+
+const JELLY_COLORS = ["#ff7eb6","#ffd166","#7ee0c3","#9db4ff","#ff9d76","#c39bff"];
+const POWER_KINDS = [
+  { id:"wide",  label:"WIDE SHELL",  color:"#ffd166" },
+  { id:"shield",label:"REEF SHIELD", color:"#7ee0c3" },
+  { id:"split", label:"SPLIT PEARL", color:"#ff7eb6" },
+  { id:"slow",  label:"SLOW TIDE",   color:"#9db4ff" }
+];
+
+function banner(txt){ S.banner = txt; S.bannerT = 2.2; }
+function burst(x,y,color,n,speed){ for(let i=0;i<n;i++){ const a = rr(0,6.283), sp = rr(speed*0.3, speed); S.particles.push({ x, y, vx: Math.cos(a)*sp, vy: Math.sin(a)*sp - 20, life: rr(0.35,0.9), t:0, r: rr(2,5), color }); } }
+
+function makeBumpers(){
+  S.bumpers = [];
+  const layouts = [
+    [[320,300],[640,220],[960,300],[480,430],[800,430]],
+    [[240,260],[520,340],[760,240],[1040,340],[640,470]],
+    [[360,240],[920,240],[640,360],[300,470],[980,470],[640,560]]
+  ];
+  const lay = layouts[(S.wave - 1) % layouts.length];
+  for(const [x,y] of lay) S.bumpers.push({ x, y, r: 26, pulse: 0, hue: pick(["#ff8fa3","#ffb26b","#7ee0c3","#9db4ff"]) });
+}
+
+function spawnWave(){
+  S.jellies = []; S.stingers = []; S.drops = [];
+  makeBumpers();
+  if(S.wave % 5 === 0){
+    S.jellies.push({ x: W/2, y: 170, vx: 60, vy: 0, r: 64, hp: 24 + S.wave*2, maxhp: 24 + S.wave*2, kind:"boss", color:"#c39bff", t: rr(0,6), shootT: 1.6 });
+    banner("WAVE " + S.wave + " — THE REEF WARDEN");
+    return;
+  }
+  const n = Math.min(6 + S.wave * 2, 22);
+  for(let i=0;i<n;i++){
+    const kind = (S.wave >= 3 && rnd() < 0.22) ? "spitter" : ((S.wave >= 2 && rnd() < 0.3) ? "armored" : "drift");
+    S.jellies.push({
+      x: rr(80, W-80), y: rr(110, 380), vx: rr(-46,46), vy: rr(-10,16),
+      r: kind === "armored" ? 30 : 24, hp: kind === "armored" ? 3 : (kind === "spitter" ? 2 : 1),
+      maxhp: kind === "armored" ? 3 : (kind === "spitter" ? 2 : 1),
+      kind, color: pick(JELLY_COLORS), t: rr(0,6), shootT: rr(1.5,3.5)
+    });
+  }
+  banner("WAVE " + S.wave);
+}
+
+function launchBall(x, y, angle){
+  const sp = 430;
+  S.balls.push({ x: x ?? S.paddle.x, y: y ?? (S.paddle.y - 16), vx: Math.cos(angle) * sp, vy: Math.sin(angle) * sp, r: 9, stuck: angle === null });
+  S.launched++;
+}
+function resetBallOnPaddle(){ S.balls = [{ x: S.paddle.x, y: S.paddle.y - 16, vx: 0, vy: 0, r: 9, stuck: true }]; }
+
+function startGame(){
+  S.score = 0; S.wave = 1; S.lives = 3; S.combo = 0; S.bestCombo = 0;
+  S.popped = 0; S.ricochets = 0; S.launched = 0; S.elapsed = 0;
+  S.power = { wide: 0, shield: false, slow: 0 };
+  S.paddle.w = S.paddle.baseW; S.paddle.x = W/2;
+  spawnWave(); resetBallOnPaddle();
+  S.mode = "play";
+}
+
+function gameOver(reason){
+  S.mode = "over"; S.overReason = reason;
+  if(S.score > S.best){ S.best = S.score; try{ localStorage.setItem("ricochet-reef-best", String(S.best)); }catch(e){} }
+  sfx.over();
+}
+
+function applyPower(kind){
+  sfx.power(); banner(kind.label + "!");
+  if(kind.id === "wide"){ S.power.wide = 14; }
+  if(kind.id === "shield"){ S.power.shield = true; }
+  if(kind.id === "slow"){ S.power.slow = 10; }
+  if(kind.id === "split"){
+    const src = S.balls.find(b => !b.stuck) || S.balls[0];
+    if(src){ const a = Math.atan2(src.vy, src.vx); launchBall(src.x, src.y, a + 0.5); launchBall(src.x, src.y, a - 0.5); }
+  }
+}
+
+// ---------- update ----------
+function step(dt){
+  S.t += dt;
+  for(const b of S.bubbles){ b.y -= b.s * dt; b.x += Math.sin(S.t * 1.3 + b.w) * 8 * dt; if(b.y < -6){ b.y = H + 6; b.x = rr(0,W); } }
+  for(let i = S.particles.length - 1; i >= 0; i--){ const p = S.particles[i]; p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy -= 26 * dt; p.vx *= 0.985; if(p.t >= p.life) S.particles.splice(i,1); }
+  if(S.shake > 0) S.shake = Math.max(0, S.shake - dt * 26);
+  if(S.bannerT > 0) S.bannerT -= dt;
+  if(S.mode !== "play") return;
+  S.elapsed += dt;
+  if(S.power.wide > 0) S.power.wide -= dt;
+  if(S.power.slow > 0) S.power.slow -= dt;
+  S.paddle.w = S.power.wide > 0 ? 240 : S.paddle.baseW;
+  if(S.comboT > 0){ S.comboT -= dt; if(S.comboT <= 0) S.combo = 0; }
+
+  const slowF = S.power.slow > 0 ? 0.62 : 1;
+  // jellies
+  for(const j of S.jellies){
+    j.t += dt;
+    j.x += j.vx * dt * slowF; j.y += (j.vy + Math.sin(j.t * 2.1) * 14) * dt * slowF;
+    if(j.x < j.r + 8){ j.x = j.r + 8; j.vx = Math.abs(j.vx); }
+    if(j.x > W - j.r - 8){ j.x = W - j.r - 8; j.vx = -Math.abs(j.vx); }
+    if(j.y < 96 + j.r){ j.y = 96 + j.r; j.vy = Math.abs(j.vy); }
+    if(j.y > 520){ j.y = 520; j.vy = -Math.abs(j.vy); }
+    if(j.kind === "spitter" || j.kind === "boss"){
+      j.shootT -= dt;
+      if(j.shootT <= 0){ j.shootT = j.kind === "boss" ? rr(0.9,1.5) : rr(2.2,3.6); S.stingers.push({ x: j.x, y: j.y + j.r, vy: 230, r: 6 }); }
+    }
+  }
+  // stingers
+  for(let i = S.stingers.length - 1; i >= 0; i--){
+    const st = S.stingers[i]; st.y += st.vy * dt;
+    if(st.y > S.paddle.y - 10 && st.y < S.paddle.y + 16 && Math.abs(st.x - S.paddle.x) < S.paddle.w/2){
+      S.stingers.splice(i,1); S.combo = 0; S.shake = 7; sfx.hurt(); burst(st.x, st.y, "#ff6b6b", 14, 160); banner("STUNG! COMBO LOST"); continue;
+    }
+    if(st.y > H + 10) S.stingers.splice(i,1);
+  }
+  // drops
+  for(let i = S.drops.length - 1; i >= 0; i--){
+    const d = S.drops[i]; d.y += 120 * dt; d.t += dt;
+    if(d.y > S.paddle.y - 14 && d.y < S.paddle.y + 18 && Math.abs(d.x - S.paddle.x) < S.paddle.w/2 + 14){ applyPower(d.kind); S.drops.splice(i,1); continue; }
+    if(d.y > H + 16) S.drops.splice(i,1);
+  }
+  // balls
+  for(let bi = S.balls.length - 1; bi >= 0; bi--){
+    const b = S.balls[bi];
+    if(b.stuck){ b.x = S.paddle.x; b.y = S.paddle.y - 16; continue; }
+    b.x += b.vx * dt * slowF; b.y += b.vy * dt * slowF;
+    if(b.x < b.r + 6){ b.x = b.r + 6; b.vx = Math.abs(b.vx); S.ricochets++; sfx.bounce(); }
+    if(b.x > W - b.r - 6){ b.x = W - b.r - 6; b.vx = -Math.abs(b.vx); S.ricochets++; sfx.bounce(); }
+    if(b.y < 92 + b.r){ b.y = 92 + b.r; b.vy = Math.abs(b.vy); S.ricochets++; sfx.bounce(); }
+    // paddle
+    if(b.vy > 0 && b.y + b.r >= S.paddle.y - 8 && b.y < S.paddle.y + 14 && Math.abs(b.x - S.paddle.x) < S.paddle.w/2 + b.r){
+      const off = clamp((b.x - S.paddle.x) / (S.paddle.w/2), -1, 1);
+      const ang = -Math.PI/2 + off * 1.05;
+      const sp = Math.min(620, Math.hypot(b.vx, b.vy) * 1.015 + 4);
+      b.vx = Math.cos(ang) * sp; b.vy = Math.sin(ang) * sp; b.y = S.paddle.y - 8 - b.r;
+      S.ricochets++; sfx.bounce(); burst(b.x, b.y, "#bfe9ff", 5, 90);
+    }
+    // bumpers
+    for(const bp of S.bumpers){
+      const d2 = dist2(b.x, b.y, bp.x, bp.y), rad = bp.r + b.r;
+      if(d2 < rad * rad){
+        const d = Math.sqrt(d2) || 1, nx = (b.x - bp.x)/d, ny = (b.y - bp.y)/d;
+        const dot = b.vx * nx + b.vy * ny;
+        b.vx -= 2 * dot * nx; b.vy -= 2 * dot * ny;
+        b.x = bp.x + nx * (rad + 1); b.y = bp.y + ny * (rad + 1);
+        bp.pulse = 1; S.ricochets++; S.score += 15; sfx.bumper(); burst(b.x, b.y, bp.hue, 8, 130);
+      }
+    }
+    // jellies
+    for(let ji = S.jellies.length - 1; ji >= 0; ji--){
+      const j = S.jellies[ji], rad = j.r + b.r;
+      if(dist2(b.x, b.y, j.x, j.y) < rad * rad){
+        const d = Math.sqrt(dist2(b.x, b.y, j.x, j.y)) || 1, nx = (b.x - j.x)/d, ny = (b.y - j.y)/d;
+        const dot = b.vx * nx + b.vy * ny; b.vx -= 2 * dot * nx; b.vy -= 2 * dot * ny;
+        b.x = j.x + nx * (rad + 1); b.y = j.y + ny * (rad + 1);
+        j.hp--; S.ricochets++;
+        if(j.hp <= 0){
+          S.jellies.splice(ji,1); S.popped++;
+          S.combo++; S.comboT = 2.2; S.bestCombo = Math.max(S.bestCombo, S.combo);
+          const base = j.kind === "boss" ? 500 : (j.kind === "armored" ? 60 : (j.kind === "spitter" ? 50 : 30));
+          S.score += base * Math.max(1, S.combo);
+          sfx.pop(S.combo); burst(j.x, j.y, j.color, j.kind === "boss" ? 60 : 22, 220);
+          if(j.kind === "boss") S.shake = 10;
+          if(rnd() < 0.24 || j.kind === "boss") S.drops.push({ x: j.x, y: j.y, t: 0, kind: pick(POWER_KINDS) });
+        } else { sfx.bumper(); burst(b.x, b.y, j.color, 6, 110); }
+        break;
+      }
+    }
+    // bottom
+    if(b.y - b.r > H + 4){
+      if(S.power.shield && S.balls.length === 1){
+        S.power.shield = false; b.y = H - 30; b.vy = -Math.abs(b.vy); banner("SHIELD SAVED THE PEARL!"); sfx.power(); burst(b.x, H - 24, "#7ee0c3", 18, 170);
+      } else {
+        S.balls.splice(bi,1);
+        if(S.balls.length === 0){
+          S.lives--; S.combo = 0; sfx.hurt(); S.shake = 8;
+          if(S.lives <= 0){ gameOver("The last pearl sank beneath the reef."); }
+          else { banner("PEARL LOST — " + S.lives + (S.lives === 1 ? " LIFE" : " LIVES") + " LEFT"); resetBallOnPaddle(); }
+        }
+      }
+    }
+  }
+  for(const bp of S.bumpers) if(bp.pulse > 0) bp.pulse = Math.max(0, bp.pulse - dt * 3);
+  if(S.mode === "play" && S.jellies.length === 0){
+    S.score += 100 * S.wave; S.wave++; spawnWave(); resetBallOnPaddle(); sfx.power();
+  }
+}
+
+// ---------- drawing ----------
+function roundRect(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+function text(str,x,y,size,color,align,weight){ ctx.font = (weight||700) + " " + size + "px 'Trebuchet MS', Verdana, sans-serif"; ctx.fillStyle = color; ctx.textAlign = align || "left"; ctx.textBaseline = "middle"; ctx.fillText(str,x,y); }
+
+function drawBackground(){
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,"#0d3a57"); g.addColorStop(0.55,"#082a42"); g.addColorStop(1,"#041a2b");
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  // light rays
+  ctx.save(); ctx.globalAlpha = 0.07; ctx.fillStyle = "#bfe9ff";
+  for(let i=0;i<5;i++){ const x = 140 + i*260 + Math.sin(S.t*0.4 + i)*24; ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x+90,0); ctx.lineTo(x+210,H); ctx.lineTo(x+40,H); ctx.closePath(); ctx.fill(); }
+  ctx.restore();
+  // seabed
+  ctx.fillStyle = "#0a2f3f"; ctx.beginPath(); ctx.moveTo(0,H);
+  for(let x=0;x<=W;x+=40) ctx.lineTo(x, H - 26 - Math.sin(x*0.012 + 2)*10 - Math.sin(x*0.004)*8);
+  ctx.lineTo(W,H); ctx.closePath(); ctx.fill();
+  // seaweed + coral silhouettes
+  ctx.strokeStyle = "rgba(46,160,140,.5)"; ctx.lineWidth = 5; ctx.lineCap = "round";
+  for(let i=0;i<9;i++){ const x = 60 + i*150; ctx.beginPath(); ctx.moveTo(x,H-8); ctx.quadraticCurveTo(x + Math.sin(S.t + i)*12, H-60, x + Math.sin(S.t*0.8 + i*2)*18, H-104); ctx.stroke(); }
+  ctx.fillStyle = "rgba(255,143,163,.55)";
+  for(const [x,h] of [[180,44],[520,34],[900,48],[1140,38]]){ ctx.beginPath(); ctx.arc(x,H-14,h*0.5,Math.PI,0); ctx.fill(); }
+  // bubbles
+  ctx.fillStyle = "rgba(190,230,255,.35)";
+  for(const b of S.bubbles){ ctx.beginPath(); ctx.arc(b.x,b.y,b.r,0,6.283); ctx.fill(); }
+}
+
+function drawJelly(j){
+  const wob = Math.sin(j.t * 5) * 0.08;
+  ctx.save(); ctx.translate(j.x, j.y);
+  ctx.fillStyle = j.color;
+  ctx.beginPath(); ctx.arc(0,0,j.r,Math.PI,0);
+  ctx.quadraticCurveTo(j.r*0.6, j.r*0.55 + wob*j.r, j.r*0.3, j.r*0.35);
+  ctx.quadraticCurveTo(0, j.r*0.6, -j.r*0.3, j.r*0.35);
+  ctx.quadraticCurveTo(-j.r*0.6, j.r*0.55 - wob*j.r, -j.r, 0);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = j.color; ctx.lineWidth = Math.max(2, j.r*0.12); ctx.lineCap = "round";
+  for(let i=-2;i<=2;i++){ ctx.beginPath(); ctx.moveTo(i*j.r*0.32, j.r*0.3); ctx.quadraticCurveTo(i*j.r*0.32 + Math.sin(j.t*6+i)*5, j.r*0.75, i*j.r*0.32 + Math.sin(j.t*6+i+1)*7, j.r*1.05); ctx.stroke(); }
+  ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.beginPath(); ctx.arc(-j.r*0.35,-j.r*0.35,j.r*0.18,0,6.283); ctx.fill();
+  ctx.fillStyle = "#10222e";
+  ctx.beginPath(); ctx.arc(-j.r*0.3,-j.r*0.05,j.r*0.09,0,6.283); ctx.fill();
+  ctx.beginPath(); ctx.arc(j.r*0.3,-j.r*0.05,j.r*0.09,0,6.283); ctx.fill();
+  if(j.kind === "armored"){ ctx.strokeStyle = "rgba(255,255,255,.75)"; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(0,0,j.r*0.78,Math.PI*1.05,Math.PI*1.95); ctx.stroke(); }
+  if(j.kind === "spitter"){ ctx.fillStyle = "#ff6b6b"; ctx.beginPath(); ctx.arc(0,j.r*0.32,j.r*0.14,0,6.283); ctx.fill(); }
+  ctx.restore();
+  if(j.maxhp > 1){ const w = j.r*1.6; ctx.fillStyle = "rgba(0,0,0,.45)"; roundRect(j.x-w/2, j.y-j.r-16, w, 7, 3); ctx.fill(); ctx.fillStyle = j.kind === "boss" ? "#c39bff" : "#7ee0c3"; roundRect(j.x-w/2, j.y-j.r-16, w * clamp(j.hp/j.maxhp,0,1), 7, 3); ctx.fill(); }
+}
+
+function drawBumper(bp){
+  const r = bp.r * (1 + bp.pulse * 0.22);
+  ctx.save(); ctx.translate(bp.x, bp.y);
+  ctx.fillStyle = bp.hue; ctx.beginPath(); ctx.arc(0,0,r,0,6.283); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,.35)"; ctx.beginPath(); ctx.arc(-r*0.3,-r*0.3,r*0.32,0,6.283); ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,.5)"; ctx.lineWidth = 2;
+  for(let i=0;i<6;i++){ const a = i * 1.047 + S.t*0.4; ctx.beginPath(); ctx.moveTo(Math.cos(a)*r*0.55, Math.sin(a)*r*0.55); ctx.lineTo(Math.cos(a)*r*0.85, Math.sin(a)*r*0.85); ctx.stroke(); }
+  ctx.restore();
+}
+
+function drawPaddle(){
+  const p = S.paddle;
+  ctx.save(); ctx.translate(p.x, p.y);
+  ctx.fillStyle = "#ffb26b"; roundRect(-p.w/2, -9, p.w, 18, 9); ctx.fill();
+  ctx.fillStyle = "#ff8f5a"; roundRect(-p.w/2, 2, p.w, 7, 3); ctx.fill();
+  ctx.strokeStyle = "rgba(120,50,20,.55)"; ctx.lineWidth = 2;
+  for(let i=-2;i<=2;i++){ ctx.beginPath(); ctx.moveTo(i*p.w*0.16, -8); ctx.quadraticCurveTo(i*p.w*0.2, 0, i*p.w*0.16, 8); ctx.stroke(); }
+  ctx.restore();
+  if(S.power.shield){ ctx.strokeStyle = "rgba(126,224,195,.8)"; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(10,H-18); ctx.lineTo(W-10,H-18); ctx.stroke(); }
+}
+
+function drawBall(b){
+  ctx.save(); ctx.translate(b.x, b.y);
+  const g = ctx.createRadialGradient(-3,-3,1,0,0,b.r+2);
+  g.addColorStop(0,"#ffffff"); g.addColorStop(0.6,"#cfeaff"); g.addColorStop(1,"#7fb8dd");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0,0,b.r,0,6.283); ctx.fill();
+  ctx.restore();
+}
+
+function drawHUD(){
+  ctx.fillStyle = "rgba(3,20,32,.82)"; ctx.fillRect(0,0,W,84);
+  ctx.strokeStyle = "rgba(126,224,195,.35)"; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(0,84); ctx.lineTo(W,84); ctx.stroke();
+  text("RICOCHET REEF", 24, 26, 21, "#7ee0c3", "left", 800);
+  text("SCORE " + S.score, 24, 58, 24, "#ffffff", "left", 800);
+  text("WAVE " + S.wave, W/2 - 130, 30, 20, "#ffd166", "center", 800);
+  text("BEST " + Math.max(S.best, S.score), W/2 - 130, 58, 16, "#9db4ff", "center", 700);
+  text("COMBO x" + Math.max(1, S.combo), W/2 + 60, 30, 20, S.combo >= 3 ? "#ff7eb6" : "#cfeaff", "center", 800);
+  if(S.comboT > 0){ ctx.fillStyle = "rgba(255,126,182,.8)"; roundRect(W/2 + 8, 48, 104 * clamp(S.comboT/2.2,0,1), 6, 3); ctx.fill(); }
+  text("PEARLS " + S.balls.length, W/2 + 240, 30, 18, "#cfeaff", "center", 700);
+  let px = W - 24;
+  for(let i=0;i<S.lives;i++){ ctx.fillStyle = "#ff7eb6"; ctx.beginPath(); ctx.arc(px - i*30, 30, 9, 0, 6.283); ctx.fill(); ctx.fillStyle = "rgba(255,255,255,.6)"; ctx.beginPath(); ctx.arc(px - i*30 - 3, 27, 3, 0, 6.283); ctx.fill(); }
+  text("LIVES", W - 24, 58, 14, "#9db4ff", "right", 700);
+  const active = [];
+  if(S.power.wide > 0) active.push("WIDE " + Math.ceil(S.power.wide) + "s");
+  if(S.power.slow > 0) active.push("SLOW " + Math.ceil(S.power.slow) + "s");
+  if(S.power.shield) active.push("SHIELD READY");
+  if(active.length) text(active.join("   "), W/2 + 130, 58, 14, "#ffd166", "center", 700);
+  text(muted ? "M: SOUND OFF" : "M: SOUND ON", W - 24, 58 - 0, 1, "rgba(0,0,0,0)", "right", 700);
+}
+
+function drawBanner(){
+  if(S.bannerT <= 0 || !S.banner) return;
+  ctx.save(); ctx.globalAlpha = clamp(S.bannerT, 0, 1);
+  ctx.fillStyle = "rgba(3,20,32,.72)"; roundRect(W/2 - 300, 108, 600, 54, 12); ctx.fill();
+  text(S.banner, W/2, 135, 26, "#ffd166", "center", 800);
+  ctx.restore();
+}
+
+function drawTitle(){
+  ctx.fillStyle = "rgba(3,16,26,.62)"; ctx.fillRect(0,0,W,H);
+  text("RICOCHET REEF", W/2, 215, 76, "#7ee0c3", "center", 900);
+  text("Bounce the pearl. Pop the jellies. Guard the reef.", W/2, 272, 24, "#cfeaff", "center", 600);
+  ctx.fillStyle = "rgba(6,32,48,.88)"; roundRect(W/2 - 330, 320, 660, 190, 16); ctx.fill();
+  ctx.strokeStyle = "rgba(126,224,195,.4)"; ctx.lineWidth = 2; roundRect(W/2 - 330, 320, 660, 190, 16); ctx.stroke();
+  text("Move: mouse, arrow keys, or touch", W/2, 362, 21, "#ffffff", "center", 600);
+  text("Launch pearl: click or Space    Pause: P    Sound: M", W/2, 398, 21, "#ffffff", "center", 600);
+  text("Chain pops for combo points. Catch falling charms:", W/2, 434, 20, "#ffd166", "center", 700);
+  text("Wide Shell · Reef Shield · Split Pearl · Slow Tide", W/2, 466, 20, "#9db4ff", "center", 600);
+  ctx.fillStyle = "#ff7eb6"; roundRect(W/2 - 150, 548, 300, 62, 14); ctx.fill();
+  text("START", W/2, 579, 30, "#1a0b16", "center", 900);
+  text("Best score: " + S.best, W/2, 648, 19, "#9db4ff", "center", 700);
+}
+
+function drawOver(){
+  ctx.fillStyle = "rgba(3,16,26,.68)"; ctx.fillRect(0,0,W,H);
+  text("GAME OVER", W/2, 190, 64, "#ff7eb6", "center", 900);
+  text(S.overReason, W/2, 240, 21, "#cfeaff", "center", 600);
+  ctx.fillStyle = "rgba(6,32,48,.9)"; roundRect(W/2 - 280, 286, 560, 252, 16); ctx.fill();
+  ctx.strokeStyle = "rgba(255,126,182,.4)"; ctx.lineWidth = 2; roundRect(W/2 - 280, 286, 560, 252, 16); ctx.stroke();
+  const rows = [
+    ["Final score", S.score], ["Wave reached", S.wave], ["Jellies popped", S.popped],
+    ["Best combo", "x" + Math.max(1, S.bestCombo)], ["Ricochets", S.ricochets],
+    ["Time survived", Math.floor(S.elapsed) + "s"], ["Best score", Math.max(S.best, S.score)]
+  ];
+  rows.forEach((r,i)=>{ text(r[0], W/2 - 240, 326 + i*32, 20, "#9db4ff", "left", 600); text(String(r[1]), W/2 + 240, 326 + i*32, 20, "#ffffff", "right", 800); });
+  ctx.fillStyle = "#7ee0c3"; roundRect(W/2 - 160, 574, 320, 60, 14); ctx.fill();
+  text("PLAY AGAIN", W/2, 604, 27, "#06231c", "center", 900);
+}
+
+function drawPaused(){
+  ctx.fillStyle = "rgba(3,16,26,.55)"; ctx.fillRect(0,0,W,H);
+  text("PAUSED", W/2, H/2 - 10, 54, "#ffd166", "center", 900);
+  text("Press P to resume", W/2, H/2 + 44, 20, "#cfeaff", "center", 600);
+}
+
+function draw(){
+  ctx.save();
+  if(S.shake > 0) ctx.translate(rr(-S.shake, S.shake), rr(-S.shake, S.shake));
+  drawBackground();
+  for(const bp of S.bumpers) drawBumper(bp);
+  for(const j of S.jellies) drawJelly(j);
+  for(const st of S.stingers){ ctx.fillStyle = "#ff6b6b"; ctx.beginPath(); ctx.moveTo(st.x, st.y + 9); ctx.lineTo(st.x - 5, st.y - 6); ctx.lineTo(st.x + 5, st.y - 6); ctx.closePath(); ctx.fill(); }
+  for(const d of S.drops){ ctx.save(); ctx.translate(d.x, d.y); ctx.rotate(Math.sin(d.t*4)*0.2); ctx.fillStyle = d.kind.color; roundRect(-15,-15,30,30,8); ctx.fill(); ctx.fillStyle = "#10222e"; text(d.kind.id === "wide" ? "W" : d.kind.id === "shield" ? "S" : d.kind.id === "split" ? "X" : "T", 0, 1, 19, "#10222e", "center", 900); ctx.restore(); }
+  for(const p of S.particles){ ctx.globalAlpha = clamp(1 - p.t/p.life, 0, 1); ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  drawPaddle();
+  for(const b of S.balls) drawBall(b);
+  if(S.mode === "play" && S.balls.some(b => b.stuck)) text("Click or press Space to launch", W/2, H - 108, 19, "#ffd166", "center", 700);
+  ctx.restore();
+  drawHUD();
+  drawBanner();
+  if(S.mode === "title") drawTitle();
+  if(S.mode === "over") drawOver();
+  if(S.mode === "paused") drawPaused();
+}
+
+// ---------- input ----------
+function pointerX(e){ const r = cv.getBoundingClientRect(); const cx = (e.touches ? e.touches[0].clientX : e.clientX); return clamp((cx - r.left) / r.width * W, S.paddle.w/2, W - S.paddle.w/2); }
+cv.addEventListener("mousemove", e => { S.paddle.x = pointerX(e); });
+cv.addEventListener("touchmove", e => { S.paddle.x = pointerX(e); e.preventDefault(); }, { passive:false });
+function press(){
+  audio();
+  if(S.mode === "title" || S.mode === "over"){ startGame(); return; }
+  if(S.mode === "play"){ const b = S.balls.find(x => x.stuck); if(b){ b.stuck = false; const a = -Math.PI/2 + rr(-0.25, 0.25); b.vx = Math.cos(a)*430; b.vy = Math.sin(a)*430; sfx.launch(); } }
+}
+cv.addEventListener("mousedown", press);
+cv.addEventListener("touchstart", e => { S.paddle.x = pointerX(e); press(); e.preventDefault(); }, { passive:false });
+const keys = {};
+addEventListener("keydown", e => {
+  keys[e.key] = true;
+  if(e.key === " "){ e.preventDefault(); press(); }
+  if(e.key === "Enter" && (S.mode === "title" || S.mode === "over")) startGame();
+  if(e.key === "p" || e.key === "P"){ if(S.mode === "play") S.mode = "paused"; else if(S.mode === "paused") S.mode = "play"; }
+  if(e.key === "m" || e.key === "M") muted = !muted;
+});
+addEventListener("keyup", e => { keys[e.key] = false; });
+
+// ---------- demo scenes for screenshots ----------
+function demoScene(kind){
+  startGame();
+  if(kind === "title"){ S.mode = "title"; S.bannerT = 0; return; }
+  if(kind === "play" || kind === "power"){
+    S.wave = 3; S.score = 1840; S.combo = 4; S.comboT = 1.6; S.bestCombo = 4; S.popped = 17; S.ricochets = 42; S.elapsed = 96;
+    spawnWave();
+    S.balls = [
+      { x: 520, y: 470, vx: 260, vy: -340, r: 9, stuck: false },
+      { x: 790, y: 380, vx: -300, vy: -260, r: 9, stuck: false }
+    ];
+    burst(640, 300, "#ff7eb6", 26, 220); burst(430, 380, "#ffd166", 16, 160);
+    S.paddle.x = 600;
+    if(kind === "power"){
+      S.power.wide = 11; S.power.shield = true; S.power.slow = 6;
+      S.drops.push({ x: 860, y: 560, t: 0.4, kind: POWER_KINDS[2] });
+      S.drops.push({ x: 380, y: 610, t: 0.9, kind: POWER_KINDS[0] });
+      banner("SPLIT PEARL!");
+    } else banner("WAVE 3");
+    S.mode = "play";
+  }
+  if(kind === "over"){
+    S.score = 5275; S.wave = 6; S.popped = 58; S.bestCombo = 9; S.ricochets = 214; S.elapsed = 342; S.best = Math.max(S.best, 5275); S.bannerT = 0;
+    gameOver("The last pearl sank beneath the reef.");
+  }
+}
+const shot = params.get("shot");
+if(shot) demoScene(shot);
+else { spawnWave(); resetBallOnPaddle(); S.mode = "title"; }
+
+// ---------- main loop ----------
+let last = performance.now();
+function frame(now){
+  let dt = Math.min(0.033, (now - last) / 1000); last = now;
+  if(keys["ArrowLeft"] || keys["a"]) S.paddle.x = clamp(S.paddle.x - 620 * dt, S.paddle.w/2, W - S.paddle.w/2);
+  if(keys["ArrowRight"] || keys["d"]) S.paddle.x = clamp(S.paddle.x + 620 * dt, S.paddle.w/2, W - S.paddle.w/2);
+  step(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+if(shot){ for(let i=0;i<90;i++) step(1/60); draw(); }
+else { draw(); requestAnimationFrame(frame); }
+</script>
+</body>
+</html>
